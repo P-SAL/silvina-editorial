@@ -3,9 +3,6 @@ from unittest import TestCase
 from src.domain.classification.article_classification_response_parser import (
     ArticleClassificationResponseParser,
 )
-from src.domain.classification.article_classification_text_sampler import (
-    ArticleClassificationTextSampler,
-)
 from src.domain.classification.article_classifier import ArticleClassifier
 from src.domain.classification.article_size_classifier import ArticleSizeClassifier
 from src.domain.classification.classification_rule_table import ClassificationRuleTable
@@ -14,27 +11,13 @@ from src.domain.classification.methodological_vocabulary_detector import (
     MethodologicalVocabularyDetector,
 )
 from src.domain.classification.reference_signal_detector import ReferenceSignalDetector
+from src.domain.dtos.article_body_dto import ArticleBodyDTO
 from src.domain.dtos.article_size_thresholds_dto import ArticleSizeThresholdsDTO
-from src.domain.dtos.classification_text_sampling_settings_dto import (
-    ClassificationTextSamplingSettingsDTO,
-)
 from src.domain.dtos.document_content_dto import DocumentContentDTO
 from src.domain.enums.article_type import ArticleType
 from src.domain.enums.classification_confidence import ClassificationConfidence
 from src.domain.exceptions.classification_errors import ClassificationFailed
 from src.domain.tests.classification.fake_llm_generator_adapter import FakeLlmGeneratorAdapter
-
-
-def _build_default_text_sampler() -> ArticleClassificationTextSampler:
-    classification_text_sampling_settings = ClassificationTextSamplingSettingsDTO(
-        introduction_character_limit=3500,
-        conclusion_character_limit=2500,
-        fallback_character_limit=6000,
-        bibliography_header_max_length=30,
-    )
-    return ArticleClassificationTextSampler(
-        classification_text_sampling_settings=classification_text_sampling_settings
-    )
 
 
 class TestArticleClassifierImrydOverride(TestCase):
@@ -61,7 +44,7 @@ class TestArticleClassifierImrydOverride(TestCase):
         self.assertEqual(self._fake_llm_generator.call_count, 1)
 
     def test_llm_call_passes_temperature_and_num_predict_as_options(self) -> None:
-        classifier = self._build_classifier(temperature=0.1, num_predict=300)
+        classifier = self._build_classifier(temperature=0.1, max_output_tokens=300)
         document_content = self._build_document_content(imryd_paragraphs=False, char_count=1000)
 
         classifier.classify(document_content)
@@ -71,7 +54,7 @@ class TestArticleClassifierImrydOverride(TestCase):
             {"temperature": 0.1, "num_predict": 300},
         )
 
-    def test_constructor_without_temperature_or_num_predict_raises_type_error(self) -> None:
+    def test_constructor_without_temperature_or_max_output_tokens_raises_type_error(self) -> None:
         kwargs = {
             "llm_generator": self._fake_llm_generator,
             "signal_detector": ImrydSignalDetector(),
@@ -83,9 +66,9 @@ class TestArticleClassifierImrydOverride(TestCase):
                     undefined_max_chars=35999,
                     long_min_chars=36000,
                     long_max_chars=40000,
+                    extra_long_max_chars=40000,
                 )
             ),
-            "text_sampler": _build_default_text_sampler(),
             "response_parser": ArticleClassificationResponseParser(),
             "signal_prompt_template": "TEXTO: {text_sample}",
             "methodological_vocabulary_detector": MethodologicalVocabularyDetector(),
@@ -113,7 +96,7 @@ class TestArticleClassifierImrydOverride(TestCase):
             classifier.classify(document_content)
 
     def _build_classifier(
-        self, temperature: float = 0.1, num_predict: int = 300
+        self, temperature: float = 0.1, max_output_tokens: int = 300
     ) -> ArticleClassifier:
         return ArticleClassifier(
             llm_generator=self._fake_llm_generator,
@@ -126,13 +109,13 @@ class TestArticleClassifierImrydOverride(TestCase):
                     undefined_max_chars=35999,
                     long_min_chars=36000,
                     long_max_chars=40000,
+                    extra_long_max_chars=40000,
                 )
             ),
-            text_sampler=_build_default_text_sampler(),
             response_parser=ArticleClassificationResponseParser(),
             signal_prompt_template="TITULO: {title}\nTEXTO: {text_sample}",
             temperature=temperature,
-            num_predict=num_predict,
+            max_output_tokens=max_output_tokens,
             methodological_vocabulary_detector=MethodologicalVocabularyDetector(),
             reference_signal_detector=ReferenceSignalDetector(),
             rule_table=ClassificationRuleTable(),
@@ -146,9 +129,15 @@ class TestArticleClassifierImrydOverride(TestCase):
             if imryd_paragraphs
             else ["Texto de cuerpo sin encabezados de sección reconocibles."]
         )
+        title = "Título de prueba"
         return DocumentContentDTO(
             word_count=100,
             char_count=char_count,
             paragraphs=paragraphs,
-            title="Título de prueba",
+            title=title,
+            body=ArticleBodyDTO(
+                title=title,
+                abstract_paragraphs=(),
+                paragraphs=("x" * (char_count - len(title) - 1),),
+            ),
         )

@@ -1,3 +1,5 @@
+from pathlib import Path
+
 from dotenv import load_dotenv
 
 from src.application.analyze_document_use_case import AnalyzeDocumentUseCase
@@ -7,9 +9,6 @@ from src.domain.citation.citation_matcher import CitationMatcher
 from src.domain.classification.article_classification_response_parser import (
     ArticleClassificationResponseParser,
 )
-from src.domain.classification.article_classification_text_sampler import (
-    ArticleClassificationTextSampler,
-)
 from src.domain.classification.article_classifier import ArticleClassifier
 from src.domain.classification.article_size_classifier import ArticleSizeClassifier
 from src.domain.classification.classification_rule_table import ClassificationRuleTable
@@ -18,14 +17,19 @@ from src.domain.classification.methodological_vocabulary_detector import (
     MethodologicalVocabularyDetector,
 )
 from src.domain.classification.reference_signal_detector import ReferenceSignalDetector
+from src.domain.document.article_body_locator import ArticleBodyLocator
+from src.domain.document.article_header_locator import ArticleHeaderLocator
+from src.domain.document.article_length_checker import ArticleLengthChecker
 from src.domain.document.character_count_port import CharacterCountPort
 from src.domain.document.citation_extraction_port import CitationExtractionPort
 from src.domain.document.content_extraction_port import ContentExtractionPort
 from src.domain.document.document_content_extractor import DocumentContentExtractor
 from src.domain.document.document_format_inspection_port import DocumentFormatInspectionPort
 from src.domain.document.document_format_inspector import DocumentFormatInspector
+from src.domain.document.document_table_port import DocumentTablePort
 from src.domain.document.document_text_port import DocumentTextPort
 from src.domain.document.reference_extraction_port import ReferenceExtractionPort
+from src.domain.document.table_markdown_renderer import TableMarkdownRenderer
 from src.domain.dtos.article_size_thresholds_dto import ArticleSizeThresholdsDTO
 from src.domain.dtos.dimension_score_dto import DimensionScoreDTO
 from src.domain.dtos.editorial_norms_dto import EditorialNormsDTO
@@ -54,15 +58,16 @@ from src.domain.quality.first_sentence_extractor import FirstSentenceExtractor
 from src.domain.quality.quality_analyzer import QualityAnalyzer
 from src.domain.quality.quality_dimension_matcher import QualityDimensionMatcher
 from src.domain.quality.quality_response_parser import QualityResponseParser
-from src.domain.quality.quality_text_sampler import QualityTextSampler
 from src.domain.quality.suitability_field_extractor import SuitabilityFieldExtractor
 from src.domain.quality.suitability_field_truncator import SuitabilityFieldTruncator
 from src.domain.quality.suitability_verdict_matcher import SuitabilityVerdictMatcher
+from src.domain.quality.trailing_score_line_locator import TrailingScoreLineLocator
 from src.domain.recommendation.recommendation_builder import RecommendationBuilder
 from src.domain.structure.structure_validator import StructureValidator
 from src.infrastructure.adapters.document.docx_citation_adapter import DocxCitationAdapter
 from src.infrastructure.adapters.document.docx_eumic_adapter import DocxEumicAdapter
 from src.infrastructure.adapters.document.docx_reference_adapter import DocxReferenceAdapter
+from src.infrastructure.adapters.document.docx_table_adapter import DocxTableAdapter
 from src.infrastructure.adapters.document.docx_text_adapter import DocxTextAdapter
 from src.infrastructure.adapters.document.paragraph_content_adapter import ParagraphContentAdapter
 from src.infrastructure.adapters.document.win32com_word_count_adapter import (
@@ -78,6 +83,9 @@ from src.infrastructure.adapters.llm_generator.ollama_backend_error_mapper impor
 from src.infrastructure.adapters.llm_generator.ollama_generator_adapter import (
     OllamaGeneratorAdapter,
 )
+from src.infrastructure.adapters.llm_generator.truncation_guard_llm_generator_adapter import (
+    TruncationGuardLlmGeneratorAdapter,
+)
 from src.infrastructure.adapters.metrics.analysis_cancellation_adapter import (
     AnalysisCancellationAdapter,
 )
@@ -91,10 +99,7 @@ from src.infrastructure.adapters.metrics.sqlite_analysis_metrics_adapter import 
 from src.infrastructure.editorial_norms_loader import EditorialNormsLoader
 from src.infrastructure.env_config import EnvConfig
 from src.infrastructure.resources.project import EDITORIAL_NORMS_FILE_PATH
-from src.infrastructure.resources.prompts.classification import (
-    PROMPTS_DIR as CLASSIFICATION_PROMPTS_DIR,
-)
-from src.infrastructure.resources.prompts.quality import PROMPTS_DIR as QUALITY_PROMPTS_DIR
+from src.infrastructure.resources.prompts import PROMPTS_ROOT
 from src.infrastructure.resources.text_resource_loader import read_text_resource
 from src.infrastructure.wirings.external_llm_generator_loader import (
     ExternalLlmGeneratorLoader,
@@ -113,7 +118,11 @@ _UNSCORED_DIMENSION_FEEDBACK = "No disponible"
 class AnalyzeDocumentUseCaseWiring:
     """Composition root for the full document analysis pipeline."""
 
-    def __init__(self) -> None:
+    def __init__(self, prompts_root: Path | None = None) -> None:
+        """Compose the pipeline; classification and quality prompts are read from prompts_root."""
+        resolved_prompts_root = PROMPTS_ROOT if prompts_root is None else prompts_root
+        self._classification_prompts_directory = str(resolved_prompts_root / "classification")
+        self._quality_prompts_directory = str(resolved_prompts_root / "quality")
         self._ollama_generator_instance: LlmGeneratorPort | None = None
         self._llm_backend_generator_instance: LlmGeneratorPort | None = None
         self._env_config_instance: EnvConfig | None = None
@@ -124,6 +133,7 @@ class AnalyzeDocumentUseCaseWiring:
     def create_use_case(self) -> AnalyzeDocumentUseCase:
         return AnalyzeDocumentUseCase(
             document_content_extractor=self._get_document_content_extractor(),
+            article_length_checker=self._get_article_length_checker(),
             citation_extractor=self._get_citation_extractor(),
             document_format_inspector=self._get_document_format_inspector(),
             grammar_checker=self._get_grammar_checker(),
@@ -144,6 +154,12 @@ class AnalyzeDocumentUseCaseWiring:
     def _get_document_text_port(self) -> DocumentTextPort:
         return DocxTextAdapter()
 
+    def _get_document_table_port(self) -> DocumentTablePort:
+        return DocxTableAdapter()
+
+    def _get_table_markdown_renderer(self) -> TableMarkdownRenderer:
+        return TableMarkdownRenderer()
+
     def _get_content_extraction_port(self) -> ContentExtractionPort:
         return ParagraphContentAdapter()
 
@@ -158,7 +174,10 @@ class AnalyzeDocumentUseCaseWiring:
         )
 
     def _get_reference_extraction_port(self) -> ReferenceExtractionPort:
-        return DocxReferenceAdapter(document_text_port=self._get_document_text_port())
+        return DocxReferenceAdapter(
+            document_text_port=self._get_document_text_port(),
+            bibliography_norms=self._get_editorial_norms().bibliography,
+        )
 
     def _get_grammar_check_port(self) -> GrammarCheckPort:
         return LanguageToolAdapter(
@@ -176,12 +195,30 @@ class AnalyzeDocumentUseCaseWiring:
             minimum_words_for_abstract_check=self._get_env_config().eumic_min_words_for_abstract_check,
         )
 
+    def _get_article_body_locator(self) -> ArticleBodyLocator:
+        editorial_norms = self._get_editorial_norms()
+        return ArticleBodyLocator(
+            abstract_norms=editorial_norms.abstract,
+            keyword_norms=editorial_norms.keywords,
+            bibliography_norms=editorial_norms.bibliography,
+        )
+
+    def _get_article_header_locator(self) -> ArticleHeaderLocator:
+        return ArticleHeaderLocator(abstract_norms=self._get_editorial_norms().abstract)
+
+    def _get_article_length_checker(self) -> ArticleLengthChecker:
+        return ArticleLengthChecker(article_length_norms=self._get_editorial_norms().article_length)
+
     def _get_document_content_extractor(self) -> DocumentContentExtractor:
         return DocumentContentExtractor(
             document_text_port=self._get_document_text_port(),
             content_extraction_port=self._get_content_extraction_port(),
             character_count_port=self._get_character_count_port(),
             reference_extraction_port=self._get_reference_extraction_port(),
+            article_body_locator=self._get_article_body_locator(),
+            article_header_locator=self._get_article_header_locator(),
+            document_table_port=self._get_document_table_port(),
+            table_markdown_renderer=self._get_table_markdown_renderer(),
         )
 
     def _get_citation_extractor(self) -> CitationExtractor:
@@ -222,15 +259,13 @@ class AnalyzeDocumentUseCaseWiring:
             llm_generator=self._get_llm_generator(purpose=AiPurpose.ARTICLE_CLASSIFICATION),
             signal_detector=ImrydSignalDetector(),
             article_size_classifier=self._get_article_size_classifier(),
-            text_sampler=ArticleClassificationTextSampler(
-                classification_text_sampling_settings=env_config.get_classification_text_sampling_settings()
-            ),
             response_parser=ArticleClassificationResponseParser(),
             signal_prompt_template=self._read_prompt_text(
-                directory=CLASSIFICATION_PROMPTS_DIR, filename="s4_s5_s6_signal_prompt.txt"
+                directory=self._classification_prompts_directory,
+                filename="s4_s5_s6_signal_prompt.txt",
             ),
             temperature=env_config.article_classifier_temperature,
-            num_predict=env_config.article_classifier_num_predict,
+            max_output_tokens=env_config.article_classification_max_output_tokens,
             methodological_vocabulary_detector=MethodologicalVocabularyDetector(),
             reference_signal_detector=ReferenceSignalDetector(),
             rule_table=ClassificationRuleTable(),
@@ -248,20 +283,25 @@ class AnalyzeDocumentUseCaseWiring:
             undefined_max_chars=env_config.article_size_undefined_max_chars,
             long_min_chars=env_config.article_size_long_min_chars,
             long_max_chars=env_config.article_size_long_max_chars,
+            extra_long_max_chars=self._get_editorial_norms().article_length.max_body_chars,
         )
 
     def _get_quality_analyzer(self) -> QualityAnalyzer:
+        env_config = self._get_env_config()
         return QualityAnalyzer(
             llm_generator=self._get_llm_generator(purpose=AiPurpose.QUALITY_ANALYSIS),
-            text_sampler=self._get_quality_text_sampler(),
             response_parser=self._get_quality_response_parser(),
             clarity_coherence_prompt_template=self._read_prompt_text(
-                directory=QUALITY_PROMPTS_DIR, filename="clarity_coherence_prompt.txt"
+                directory=self._quality_prompts_directory,
+                filename="clarity_coherence_prompt.txt",
             ),
             argumentation_conclusions_prompt_template=self._read_prompt_text(
-                directory=QUALITY_PROMPTS_DIR, filename="argumentation_conclusions_prompt.txt"
+                directory=self._quality_prompts_directory,
+                filename="argumentation_conclusions_prompt.txt",
             ),
             editorial_suitability_analyzer=self._get_editorial_suitability_analyzer(),
+            quality_level_thresholds=env_config.get_quality_level_thresholds(),
+            max_output_tokens=env_config.quality_analysis_max_output_tokens,
         )
 
     def _get_quality_response_parser(self) -> QualityResponseParser:
@@ -270,7 +310,11 @@ class AnalyzeDocumentUseCaseWiring:
             score_extractor=self._get_dimension_score_extractor(),
             feedback_extractor=self._get_dimension_feedback_extractor(),
             unscored_dimension=self._get_unscored_dimension(),
+            trailing_score_line_locator=self._get_trailing_score_line_locator(),
         )
+
+    def _get_trailing_score_line_locator(self) -> TrailingScoreLineLocator:
+        return TrailingScoreLineLocator()
 
     def _get_quality_dimension_matcher(self) -> QualityDimensionMatcher:
         return QualityDimensionMatcher()
@@ -348,25 +392,23 @@ class AnalyzeDocumentUseCaseWiring:
             llm_generator=self._get_llm_generator(purpose=AiPurpose.EDITORIAL_SUITABILITY),
             parser=self._get_editorial_suitability_parser(),
             contribution_prompt_template=self._read_prompt_text(
-                directory=QUALITY_PROMPTS_DIR, filename="contribution_prompt.txt"
+                directory=self._quality_prompts_directory,
+                filename="contribution_prompt.txt",
             ),
             alignment_prompt_template=self._read_prompt_text(
-                directory=QUALITY_PROMPTS_DIR, filename="alignment_prompt.txt"
+                directory=self._quality_prompts_directory,
+                filename="alignment_prompt.txt",
             ),
             research_lines=self._read_prompt_text(
-                directory=QUALITY_PROMPTS_DIR, filename="research_lines.txt"
+                directory=self._quality_prompts_directory,
+                filename="research_lines.txt",
             ),
             temperature=env_config.article_classifier_temperature,
-            num_predict=env_config.article_classifier_num_predict,
+            max_output_tokens=env_config.editorial_suitability_max_output_tokens,
         )
 
     def _read_prompt_text(self, directory: str, filename: str) -> str:
         return read_text_resource(directory=directory, filename=filename)
-
-    def _get_quality_text_sampler(self) -> QualityTextSampler:
-        return QualityTextSampler(
-            quality_text_sampling_settings=self._get_env_config().get_quality_text_sampling_settings()
-        )
 
     def _get_ollama_generator(self) -> LlmGeneratorPort:
         if self._ollama_generator_instance is None:
@@ -424,14 +466,16 @@ class AnalyzeDocumentUseCaseWiring:
 
     def _get_llm_generator(self, purpose: AiPurpose) -> LlmGeneratorPort:
         env_config = self._get_env_config()
-        return AuditedLlmGeneratorAdapter(
-            generator=self._get_llm_backend_generator(),
-            metrics_port=self._get_analysis_metrics_port(),
-            analysis_context_port=self._get_analysis_context_port(),
-            provider=env_config.llm_provider,
-            model_name=self._get_active_model_name(),
-            purpose=purpose,
-            audit_payload_policy=self._get_audit_payload_policy(),
+        return TruncationGuardLlmGeneratorAdapter(
+            generator=AuditedLlmGeneratorAdapter(
+                generator=self._get_llm_backend_generator(),
+                metrics_port=self._get_analysis_metrics_port(),
+                analysis_context_port=self._get_analysis_context_port(),
+                provider=env_config.llm_provider,
+                model_name=self._get_active_model_name(),
+                purpose=purpose,
+                audit_payload_policy=self._get_audit_payload_policy(),
+            ),
         )
 
     def _get_analysis_metrics_recorder(self) -> AnalysisMetricsRecorder:

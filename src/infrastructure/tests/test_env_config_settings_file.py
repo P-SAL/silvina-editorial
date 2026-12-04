@@ -4,12 +4,6 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
-from src.domain.dtos.classification_text_sampling_settings_dto import (
-    ClassificationTextSamplingSettingsDTO,
-)
-from src.domain.dtos.quality_text_sampling_settings_dto import (
-    QualityTextSamplingSettingsDTO,
-)
 from src.domain.dtos.recommendation_settings_dto import RecommendationSettingsDTO
 from src.domain.exceptions.settings_errors import SettingsFileNotFound, SettingValueMissing
 from src.infrastructure.adapters.grammar.language_tool_settings import (
@@ -91,69 +85,6 @@ class TestEnvConfigSettingsFile(TestCase):
             settings.critical_grammar_threshold, expected["critical_grammar_threshold"]
         )
 
-    def test_get_quality_text_sampling_settings_maps_every_field_from_the_settings_file(self):
-        expected = CompleteTestSettings.expected_values()
-        with patch.dict(environ, self._complete_environment(), clear=True):
-            config = EnvConfig(settings_file_path=self._settings_file_path)
-            settings = config.get_quality_text_sampling_settings()
-
-        self.assertIsInstance(settings, QualityTextSamplingSettingsDTO)
-        self.assertEqual(settings.min_sample_word_count, expected["quality_min_sample_word_count"])
-        self.assertEqual(
-            settings.text_sample_character_limit,
-            expected["quality_text_sample_character_limit"],
-        )
-        self.assertEqual(
-            settings.reference_line_prefix_length,
-            expected["quality_text_sample_reference_line_prefix_length"],
-        )
-        self.assertEqual(
-            settings.introduction_paragraph_count,
-            expected["quality_text_sample_introduction_paragraph_count"],
-        )
-        self.assertEqual(
-            settings.middle_paragraph_count,
-            expected["quality_text_sample_middle_paragraph_count"],
-        )
-        self.assertEqual(
-            settings.conclusion_paragraph_limit,
-            expected["quality_text_sample_conclusion_paragraph_limit"],
-        )
-        self.assertEqual(
-            settings.fallback_tail_paragraph_count,
-            expected["quality_text_sample_fallback_tail_paragraph_count"],
-        )
-        self.assertEqual(
-            settings.conclusion_header_marker,
-            expected["quality_text_sample_conclusion_header_marker"],
-        )
-
-    def test_get_classification_text_sampling_settings_maps_every_field_from_the_settings_file(
-        self,
-    ):
-        expected = CompleteTestSettings.expected_values()
-        with patch.dict(environ, self._complete_environment(), clear=True):
-            config = EnvConfig(settings_file_path=self._settings_file_path)
-            settings = config.get_classification_text_sampling_settings()
-
-        self.assertIsInstance(settings, ClassificationTextSamplingSettingsDTO)
-        self.assertEqual(
-            settings.introduction_character_limit,
-            expected["article_classification_sample_introduction_character_limit"],
-        )
-        self.assertEqual(
-            settings.conclusion_character_limit,
-            expected["article_classification_sample_conclusion_character_limit"],
-        )
-        self.assertEqual(
-            settings.fallback_character_limit,
-            expected["article_classification_sample_fallback_character_limit"],
-        )
-        self.assertEqual(
-            settings.bibliography_header_max_length,
-            expected["article_classification_bibliography_header_max_length"],
-        )
-
     def test_get_language_tool_settings_maps_every_field_from_the_settings_file(self):
         expected = CompleteTestSettings.expected_values()
         with patch.dict(environ, self._complete_environment(), clear=True):
@@ -162,9 +93,6 @@ class TestEnvConfigSettingsFile(TestCase):
 
         self.assertIsInstance(settings, LanguageToolSettings)
         self.assertEqual(settings.max_replacements, expected["grammar_max_replacements"])
-        self.assertEqual(settings.max_paragraphs, expected["grammar_max_paragraphs"])
-        self.assertEqual(settings.max_chars, expected["grammar_max_chars"])
-        self.assertEqual(settings.max_errors, expected["grammar_max_errors"])
 
     def test_float_value_comes_from_the_given_settings_file(self):
         self._write_settings({"article_classifier_temperature": 0.4})
@@ -181,14 +109,6 @@ class TestEnvConfigSettingsFile(TestCase):
             config = EnvConfig(settings_file_path=self._settings_file_path)
 
         self.assertEqual(config.article_size_long_max_chars, 45000)
-
-    def test_string_value_comes_from_the_given_settings_file(self):
-        self._write_settings({"quality_text_sample_conclusion_header_marker": "cierre"})
-
-        with patch.dict(environ, self._complete_environment(), clear=True):
-            config = EnvConfig(settings_file_path=self._settings_file_path)
-
-        self.assertEqual(config.quality_text_sample_conclusion_header_marker, "cierre")
 
     def test_environment_variable_overrides_the_quality_level_threshold(self):
         environment = self._complete_environment({"QUALITY_LEVEL_GOOD_THRESHOLD": "8.0"})
@@ -239,28 +159,28 @@ class TestEnvConfigSettingsFile(TestCase):
         self.assertEqual(config.report_words_per_page, 275)
 
     def test_value_comes_from_the_given_settings_file(self):
-        self._write_settings({"grammar_max_paragraphs": 7})
+        self._write_settings({"grammar_max_replacements": 7})
 
         with patch.dict(environ, self._complete_environment(), clear=True):
             config = EnvConfig(settings_file_path=self._settings_file_path)
 
-        self.assertEqual(config.grammar_max_paragraphs, 7)
+        self.assertEqual(config.grammar_max_replacements, 7)
 
     def test_environment_variable_overrides_the_settings_file(self):
-        environment = self._complete_environment({"GRAMMAR_MAX_PARAGRAPHS": "42"})
+        environment = self._complete_environment({"GRAMMAR_MAX_REPLACEMENTS": "42"})
 
         with patch.dict(environ, environment, clear=True):
             config = EnvConfig(settings_file_path=self._settings_file_path)
 
-        self.assertEqual(config.grammar_max_paragraphs, 42)
+        self.assertEqual(config.grammar_max_replacements, 42)
 
     def test_raises_setting_value_missing_naming_the_missing_key(self):
-        self._write_settings({"grammar_max_paragraphs": None})
+        self._write_settings({"grammar_max_replacements": None})
 
         with patch.dict(environ, self._complete_environment(), clear=True):
             with self.assertRaises(SettingValueMissing) as context:
                 EnvConfig(settings_file_path=self._settings_file_path)
-            self.assertRegex(context.exception.dict()["error"], "max_paragraphs")
+            self.assertRegex(context.exception.dict()["error"], "max_replacements")
 
     def test_raises_settings_file_not_found_when_the_settings_file_does_not_exist(self):
         missing_settings_file_path = Path(self._temporary_directory.name) / "missing.toml"
@@ -276,3 +196,41 @@ class TestEnvConfigSettingsFile(TestCase):
             config = EnvConfig(settings_file_path=self._settings_file_path)
 
         self.assertEqual(config.eumic_min_words_for_abstract_check, 1500)
+
+    def test_environment_variable_overrides_the_article_classification_max_output_tokens(self):
+        environment = self._complete_environment(
+            {"ARTICLE_CLASSIFICATION_MAX_OUTPUT_TOKENS": "256"}
+        )
+
+        with patch.dict(environ, environment, clear=True):
+            config = EnvConfig(settings_file_path=self._settings_file_path)
+
+        self.assertEqual(config.article_classification_max_output_tokens, 256)
+
+    def test_environment_variable_overrides_the_editorial_suitability_max_output_tokens(self):
+        environment = self._complete_environment(
+            {"EDITORIAL_SUITABILITY_MAX_OUTPUT_TOKENS": "2000"}
+        )
+
+        with patch.dict(environ, environment, clear=True):
+            config = EnvConfig(settings_file_path=self._settings_file_path)
+
+        self.assertEqual(config.editorial_suitability_max_output_tokens, 2000)
+
+    def test_environment_variable_overrides_the_quality_analysis_max_output_tokens(self):
+        environment = self._complete_environment({"QUALITY_ANALYSIS_MAX_OUTPUT_TOKENS": "8192"})
+
+        with patch.dict(environ, environment, clear=True):
+            config = EnvConfig(settings_file_path=self._settings_file_path)
+
+        self.assertEqual(config.quality_analysis_max_output_tokens, 8192)
+
+    def test_raises_setting_value_missing_naming_the_quality_analysis_max_output_tokens(self):
+        self._write_settings({"quality_analysis_max_output_tokens": None})
+
+        with patch.dict(environ, self._complete_environment(), clear=True):
+            with self.assertRaises(SettingValueMissing) as context:
+                EnvConfig(settings_file_path=self._settings_file_path)
+            self.assertRegex(
+                context.exception.dict()["error"], "quality_analysis_max_output_tokens"
+            )

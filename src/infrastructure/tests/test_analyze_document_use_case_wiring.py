@@ -8,19 +8,17 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from src.application.analyze_document_use_case import AnalyzeDocumentUseCase
-from src.domain.dtos.classification_text_sampling_settings_dto import (
-    ClassificationTextSamplingSettingsDTO,
-)
-from src.domain.dtos.quality_text_sampling_settings_dto import (
-    QualityTextSamplingSettingsDTO,
-)
+from src.domain.dtos.llm_generation_dto import LlmGenerationDTO
 from src.domain.dtos.recommendation_settings_dto import RecommendationSettingsDTO
 from src.domain.enums.ai_provider import AiProvider
 from src.domain.enums.ai_purpose import AiPurpose
 from src.domain.enums.app_mode import AppMode
 from src.domain.enums.execution_status import ExecutionStatus
+from src.domain.enums.llm_done_reason import LlmDoneReason
 from src.domain.enums.section_name import SectionName
+from src.domain.exceptions.language_model_errors import LanguageModelOutputTruncated
 from src.domain.exceptions.settings_errors import SettingValueMissing
+from src.domain.metrics.analysis_metrics_port import AnalysisMetricsPort
 from src.domain.metrics.analysis_tracker import AnalysisTracker
 from src.domain.metrics.audit_payload_policy import AuditPayloadPolicy
 from src.domain.ports.llm_generator_port import LlmGeneratorPort
@@ -34,11 +32,13 @@ from src.domain.quality.quality_response_parser import QualityResponseParser
 from src.domain.quality.suitability_field_extractor import SuitabilityFieldExtractor
 from src.domain.quality.suitability_field_truncator import SuitabilityFieldTruncator
 from src.domain.quality.suitability_verdict_matcher import SuitabilityVerdictMatcher
+from src.domain.quality.trailing_score_line_locator import TrailingScoreLineLocator
 from src.domain.structure.structure_validator import StructureValidator
 from src.domain.tests.classification.fake_llm_generator_adapter import FakeLlmGeneratorAdapter
 from src.domain.tests.dtos.editorial_norms_builder_for_test import (
     build_editorial_norms_for_test,
 )
+from src.domain.tests.metrics.fake_analysis_metrics_port import FakeAnalysisMetricsPort
 from src.domain.tests.structure.structure_norms_builder_for_test import (
     build_structure_norms_for_test,
 )
@@ -48,11 +48,11 @@ from src.infrastructure.adapters.grammar.language_tool_adapter import LanguageTo
 from src.infrastructure.adapters.grammar.language_tool_settings import (
     LanguageToolSettings,
 )
-from src.infrastructure.adapters.llm_generator.audited_llm_generator_adapter import (
-    AuditedLlmGeneratorAdapter,
-)
 from src.infrastructure.adapters.llm_generator.ollama_generator_adapter import (
     OllamaGeneratorAdapter,
+)
+from src.infrastructure.adapters.llm_generator.truncation_guard_llm_generator_adapter import (
+    TruncationGuardLlmGeneratorAdapter,
 )
 from src.infrastructure.adapters.metrics.fail_safe_analysis_metrics_adapter import (
     FailSafeAnalysisMetricsAdapter,
@@ -60,6 +60,7 @@ from src.infrastructure.adapters.metrics.fail_safe_analysis_metrics_adapter impo
 from src.infrastructure.adapters.metrics.sqlite_analysis_metrics_adapter import (
     SqliteAnalysisMetricsAdapter,
 )
+from src.infrastructure.resources.prompts import PROMPTS_ROOT
 from src.infrastructure.resources.prompts.classification import (
     PROMPTS_DIR as CLASSIFICATION_PROMPTS_DIR,
 )
@@ -71,6 +72,12 @@ from src.infrastructure.tests.test_doubles.complete_test_environment import (
 )
 from src.infrastructure.tests.test_doubles.complete_test_settings import (
     CompleteTestSettings,
+)
+from src.infrastructure.tests.test_doubles.fixed_generation_llm_generator_adapter import (
+    FixedGenerationLlmGeneratorAdapter,
+)
+from src.infrastructure.tests.test_doubles.truncation_guard_unwrapper_for_test import (
+    TruncationGuardUnwrapperForTest,
 )
 from src.infrastructure.wirings.analyze_document_use_case_wiring import (
     AnalyzeDocumentUseCaseWiring,
@@ -142,6 +149,13 @@ class TestAnalyzeDocumentUseCaseWiring(TestCase):
         self.assertEqual(quality_response_parser._unscored_dimension.score, 7.0)
         self.assertEqual(quality_response_parser._unscored_dimension.feedback, "No disponible")
 
+    def test_wiring_builds_quality_response_parser_holding_trailing_score_line_locator(self):
+        wiring = AnalyzeDocumentUseCaseWiring()
+        quality_response_parser = wiring._get_quality_response_parser()
+        self.assertIsInstance(
+            quality_response_parser._trailing_score_line_locator, TrailingScoreLineLocator
+        )
+
     def test_wiring_builds_editorial_suitability_parser_holding_collaborators(self):
         wiring = AnalyzeDocumentUseCaseWiring()
         parser = wiring._get_editorial_suitability_parser()
@@ -158,12 +172,12 @@ class TestAnalyzeDocumentUseCaseWiring(TestCase):
     def test_article_classifier_and_quality_analyzer_wrap_the_same_ollama_generator(self):
         wiring = AnalyzeDocumentUseCaseWiring()
         use_case = wiring.create_use_case()
-        classifier_generator = use_case._article_classifier._llm_generator
-        quality_generator = use_case._quality_analyzer._llm_generator
-        self.assertIsInstance(classifier_generator, AuditedLlmGeneratorAdapter)
-        self.assertIsInstance(quality_generator, AuditedLlmGeneratorAdapter)
-        assert isinstance(classifier_generator, AuditedLlmGeneratorAdapter)
-        assert isinstance(quality_generator, AuditedLlmGeneratorAdapter)
+        classifier_guard = use_case._article_classifier._llm_generator
+        quality_guard = use_case._quality_analyzer._llm_generator
+        self.assertIsInstance(classifier_guard, TruncationGuardLlmGeneratorAdapter)
+        self.assertIsInstance(quality_guard, TruncationGuardLlmGeneratorAdapter)
+        classifier_generator = TruncationGuardUnwrapperForTest.audited_generator(classifier_guard)
+        quality_generator = TruncationGuardUnwrapperForTest.audited_generator(quality_guard)
         self.assertIs(
             classifier_generator._generator,
             quality_generator._generator,
@@ -173,26 +187,22 @@ class TestAnalyzeDocumentUseCaseWiring(TestCase):
         with patch.dict(environ, {"OLLAMA_MODEL_NAME": "custom-editorial-model"}):
             use_case = AnalyzeDocumentUseCaseWiring().create_use_case()
 
-        classifier_generator = use_case._article_classifier._llm_generator
-        quality_generator = use_case._quality_analyzer._llm_generator
-        editorial_generator = (
-            use_case._quality_analyzer._editorial_suitability_analyzer._llm_generator
-        )
+        classifier_guard = use_case._article_classifier._llm_generator
+        quality_guard = use_case._quality_analyzer._llm_generator
+        editorial_guard = use_case._quality_analyzer._editorial_suitability_analyzer._llm_generator
 
-        self.assertIsInstance(classifier_generator, AuditedLlmGeneratorAdapter)
-        assert isinstance(classifier_generator, AuditedLlmGeneratorAdapter)
+        classifier_generator = TruncationGuardUnwrapperForTest.audited_generator(classifier_guard)
+        quality_generator = TruncationGuardUnwrapperForTest.audited_generator(quality_guard)
+        editorial_generator = TruncationGuardUnwrapperForTest.audited_generator(editorial_guard)
+
         self.assertEqual(classifier_generator._provider, AiProvider.OLLAMA)
         self.assertEqual(classifier_generator._model_name, "custom-editorial-model")
         self.assertEqual(classifier_generator._purpose, AiPurpose.ARTICLE_CLASSIFICATION)
 
-        self.assertIsInstance(quality_generator, AuditedLlmGeneratorAdapter)
-        assert isinstance(quality_generator, AuditedLlmGeneratorAdapter)
         self.assertEqual(quality_generator._provider, AiProvider.OLLAMA)
         self.assertEqual(quality_generator._model_name, "custom-editorial-model")
         self.assertEqual(quality_generator._purpose, AiPurpose.QUALITY_ANALYSIS)
 
-        self.assertIsInstance(editorial_generator, AuditedLlmGeneratorAdapter)
-        assert isinstance(editorial_generator, AuditedLlmGeneratorAdapter)
         self.assertEqual(editorial_generator._provider, AiProvider.OLLAMA)
         self.assertEqual(editorial_generator._model_name, "custom-editorial-model")
         self.assertEqual(editorial_generator._purpose, AiPurpose.EDITORIAL_SUITABILITY)
@@ -200,17 +210,15 @@ class TestAnalyzeDocumentUseCaseWiring(TestCase):
     def test_audited_adapters_and_tracker_share_metrics_port_and_audit_policy(self):
         use_case = AnalyzeDocumentUseCaseWiring().create_use_case()
 
-        classifier_generator = use_case._article_classifier._llm_generator
-        quality_generator = use_case._quality_analyzer._llm_generator
-        editorial_generator = (
+        classifier_generator = TruncationGuardUnwrapperForTest.audited_generator(
+            use_case._article_classifier._llm_generator
+        )
+        quality_generator = TruncationGuardUnwrapperForTest.audited_generator(
+            use_case._quality_analyzer._llm_generator
+        )
+        editorial_generator = TruncationGuardUnwrapperForTest.audited_generator(
             use_case._quality_analyzer._editorial_suitability_analyzer._llm_generator
         )
-        self.assertIsInstance(classifier_generator, AuditedLlmGeneratorAdapter)
-        self.assertIsInstance(quality_generator, AuditedLlmGeneratorAdapter)
-        self.assertIsInstance(editorial_generator, AuditedLlmGeneratorAdapter)
-        assert isinstance(classifier_generator, AuditedLlmGeneratorAdapter)
-        assert isinstance(quality_generator, AuditedLlmGeneratorAdapter)
-        assert isinstance(editorial_generator, AuditedLlmGeneratorAdapter)
 
         tracker_metrics_port = use_case._analysis_tracker._metrics_recorder._metrics_port
 
@@ -337,6 +345,33 @@ class TestAnalyzeDocumentUseCaseWiring(TestCase):
         self.assertEqual(input_payload, prompt)
         self.assertEqual(output_payload, response_content)
 
+    def test_truncated_generation_is_recorded_before_the_guard_raises(self):
+        metrics_port = FakeAnalysisMetricsPort()
+        truncated_generation = LlmGenerationDTO(
+            text="cut response",
+            prompt_tokens=120,
+            completion_tokens=128,
+            done_reason=LlmDoneReason.LENGTH.value,
+        )
+
+        class InlineWiring(AnalyzeDocumentUseCaseWiring):
+            def _get_ollama_generator(self) -> LlmGeneratorPort:
+                return FixedGenerationLlmGeneratorAdapter(generation_result=truncated_generation)
+
+            def _get_analysis_metrics_port(self) -> AnalysisMetricsPort:
+                return metrics_port
+
+        use_case = InlineWiring().create_use_case()
+        classifier_guard = use_case._article_classifier._llm_generator
+
+        with self.assertRaises(LanguageModelOutputTruncated):
+            classifier_guard.generate(prompt="prompt for a truncated classification")
+
+        self.assertEqual(len(metrics_port.recorded_ai_interactions), 1)
+        interaction = metrics_port.recorded_ai_interactions[0]
+        self.assertEqual(interaction.done_reason, LlmDoneReason.LENGTH.value)
+        self.assertEqual(interaction.status, ExecutionStatus.SUCCESS)
+
     @staticmethod
     def _complete_environment(overrides: dict[str, str] | None = None) -> dict[str, str]:
         environment = {
@@ -415,140 +450,15 @@ class TestAnalyzeDocumentUseCaseWiring(TestCase):
         self.assertEqual(
             port._language_tool_settings.max_replacements, expected["grammar_max_replacements"]
         )
-        self.assertEqual(
-            port._language_tool_settings.max_paragraphs, expected["grammar_max_paragraphs"]
-        )
-        self.assertEqual(port._language_tool_settings.max_chars, expected["grammar_max_chars"])
-        self.assertEqual(port._language_tool_settings.max_errors, expected["grammar_max_errors"])
 
     def test_env_vars_override_grammar_adapter_parameters(self):
-        overrides = {
-            "GRAMMAR_MAX_REPLACEMENTS": "5",
-            "GRAMMAR_MAX_PARAGRAPHS": "30",
-            "GRAMMAR_MAX_CHARS": "8000",
-            "GRAMMAR_MAX_ERRORS": "15",
-        }
-        with patch.dict(environ, overrides):
+        with patch.dict(environ, {"GRAMMAR_MAX_REPLACEMENTS": "5"}):
             result = AnalyzeDocumentUseCaseWiring().create_use_case()
         port = result._grammar_checker._grammar_check_port
         self.assertIsInstance(port, LanguageToolAdapter)
         assert isinstance(port, LanguageToolAdapter)
         self.assertIsInstance(port._language_tool_settings, LanguageToolSettings)
         self.assertEqual(port._language_tool_settings.max_replacements, 5)
-        self.assertEqual(port._language_tool_settings.max_paragraphs, 30)
-        self.assertEqual(port._language_tool_settings.max_chars, 8000)
-        self.assertEqual(port._language_tool_settings.max_errors, 15)
-
-    def test_default_quality_text_sampler_parameters_when_env_vars_absent(self):
-        expected = CompleteTestSettings.expected_values()
-        result = self._create_use_case_from_test_settings()
-        sampler = result._quality_analyzer._text_sampler
-        settings = sampler._quality_text_sampling_settings
-        self.assertIsInstance(settings, QualityTextSamplingSettingsDTO)
-        self.assertEqual(settings.min_sample_word_count, expected["quality_min_sample_word_count"])
-        self.assertEqual(
-            settings.text_sample_character_limit,
-            expected["quality_text_sample_character_limit"],
-        )
-        self.assertEqual(
-            settings.reference_line_prefix_length,
-            expected["quality_text_sample_reference_line_prefix_length"],
-        )
-        self.assertEqual(
-            settings.introduction_paragraph_count,
-            expected["quality_text_sample_introduction_paragraph_count"],
-        )
-        self.assertEqual(
-            settings.middle_paragraph_count,
-            expected["quality_text_sample_middle_paragraph_count"],
-        )
-        self.assertEqual(
-            settings.conclusion_paragraph_limit,
-            expected["quality_text_sample_conclusion_paragraph_limit"],
-        )
-        self.assertEqual(
-            settings.fallback_tail_paragraph_count,
-            expected["quality_text_sample_fallback_tail_paragraph_count"],
-        )
-        self.assertEqual(
-            settings.conclusion_header_marker,
-            expected["quality_text_sample_conclusion_header_marker"],
-        )
-
-    def test_env_vars_override_quality_text_sampler_parameters(self):
-        overrides = {
-            "QUALITY_MIN_SAMPLE_WORD_COUNT": "500",
-            "QUALITY_TEXT_SAMPLE_CHARACTER_LIMIT": "9000",
-            "QUALITY_TEXT_SAMPLE_REFERENCE_LINE_PREFIX_LENGTH": "90",
-            "QUALITY_TEXT_SAMPLE_INTRODUCTION_PARAGRAPH_COUNT": "4",
-            "QUALITY_TEXT_SAMPLE_MIDDLE_PARAGRAPH_COUNT": "3",
-            "QUALITY_TEXT_SAMPLE_CONCLUSION_PARAGRAPH_LIMIT": "5",
-            "QUALITY_TEXT_SAMPLE_FALLBACK_TAIL_PARAGRAPH_COUNT": "3",
-            "QUALITY_TEXT_SAMPLE_CONCLUSION_HEADER_MARKER": "cierre",
-        }
-        with patch.dict(environ, overrides):
-            result = AnalyzeDocumentUseCaseWiring().create_use_case()
-        sampler = result._quality_analyzer._text_sampler
-        self.assertIsInstance(
-            sampler._quality_text_sampling_settings, QualityTextSamplingSettingsDTO
-        )
-        self.assertEqual(sampler._quality_text_sampling_settings.min_sample_word_count, 500)
-        self.assertEqual(sampler._quality_text_sampling_settings.text_sample_character_limit, 9000)
-        self.assertEqual(sampler._quality_text_sampling_settings.reference_line_prefix_length, 90)
-        self.assertEqual(sampler._quality_text_sampling_settings.introduction_paragraph_count, 4)
-        self.assertEqual(sampler._quality_text_sampling_settings.middle_paragraph_count, 3)
-        self.assertEqual(sampler._quality_text_sampling_settings.conclusion_paragraph_limit, 5)
-        self.assertEqual(sampler._quality_text_sampling_settings.fallback_tail_paragraph_count, 3)
-        self.assertEqual(sampler._quality_text_sampling_settings.conclusion_header_marker, "cierre")
-
-    def test_default_article_classification_text_sampler_parameters_when_env_vars_absent(self):
-        expected = CompleteTestSettings.expected_values()
-        result = self._create_use_case_from_test_settings()
-        sampler = result._article_classifier._text_sampler
-        settings = sampler._classification_text_sampling_settings
-        self.assertIsInstance(settings, ClassificationTextSamplingSettingsDTO)
-        self.assertEqual(
-            settings.introduction_character_limit,
-            expected["article_classification_sample_introduction_character_limit"],
-        )
-        self.assertEqual(
-            settings.conclusion_character_limit,
-            expected["article_classification_sample_conclusion_character_limit"],
-        )
-        self.assertEqual(
-            settings.fallback_character_limit,
-            expected["article_classification_sample_fallback_character_limit"],
-        )
-        self.assertEqual(
-            settings.bibliography_header_max_length,
-            expected["article_classification_bibliography_header_max_length"],
-        )
-
-    def test_env_vars_override_article_classification_text_sampler_parameters(self):
-        overrides = {
-            "ARTICLE_CLASSIFICATION_SAMPLE_INTRODUCTION_CHARACTER_LIMIT": "4000",
-            "ARTICLE_CLASSIFICATION_SAMPLE_CONCLUSION_CHARACTER_LIMIT": "3000",
-            "ARTICLE_CLASSIFICATION_SAMPLE_FALLBACK_CHARACTER_LIMIT": "7000",
-            "ARTICLE_CLASSIFICATION_BIBLIOGRAPHY_HEADER_MAX_LENGTH": "40",
-        }
-        with patch.dict(environ, overrides):
-            result = AnalyzeDocumentUseCaseWiring().create_use_case()
-        sampler = result._article_classifier._text_sampler
-        self.assertIsInstance(
-            sampler._classification_text_sampling_settings, ClassificationTextSamplingSettingsDTO
-        )
-        self.assertEqual(
-            sampler._classification_text_sampling_settings.introduction_character_limit, 4000
-        )
-        self.assertEqual(
-            sampler._classification_text_sampling_settings.conclusion_character_limit, 3000
-        )
-        self.assertEqual(
-            sampler._classification_text_sampling_settings.fallback_character_limit, 7000
-        )
-        self.assertEqual(
-            sampler._classification_text_sampling_settings.bibliography_header_max_length, 40
-        )
 
     def test_missing_ollama_think_raises_setting_value_missing(self):
         env_without = {k: v for k, v in environ.items() if k != "OLLAMA_THINK"}
@@ -559,8 +469,9 @@ class TestAnalyzeDocumentUseCaseWiring(TestCase):
     def test_env_var_overrides_ollama_think(self):
         with patch.dict(environ, {"OLLAMA_THINK": "true"}):
             result = AnalyzeDocumentUseCaseWiring().create_use_case()
-        audited_generator = result._article_classifier._llm_generator
-        assert isinstance(audited_generator, AuditedLlmGeneratorAdapter)
+        audited_generator = TruncationGuardUnwrapperForTest.audited_generator(
+            result._article_classifier._llm_generator
+        )
         generator = audited_generator._generator
         self.assertIsInstance(generator, OllamaGeneratorAdapter)
         assert isinstance(generator, OllamaGeneratorAdapter)
@@ -575,8 +486,9 @@ class TestAnalyzeDocumentUseCaseWiring(TestCase):
     def test_env_var_overrides_ollama_keep_alive(self):
         with patch.dict(environ, {"OLLAMA_MODEL_KEEP_ALIVE": "30m"}):
             result = AnalyzeDocumentUseCaseWiring().create_use_case()
-        audited_generator = result._article_classifier._llm_generator
-        assert isinstance(audited_generator, AuditedLlmGeneratorAdapter)
+        audited_generator = TruncationGuardUnwrapperForTest.audited_generator(
+            result._article_classifier._llm_generator
+        )
         generator = audited_generator._generator
         self.assertIsInstance(generator, OllamaGeneratorAdapter)
         assert isinstance(generator, OllamaGeneratorAdapter)
@@ -586,8 +498,9 @@ class TestAnalyzeDocumentUseCaseWiring(TestCase):
         env_without = {k: v for k, v in environ.items() if k != "OLLAMA_NUM_CTX"}
         with patch.dict(environ, env_without, clear=True):
             result = AnalyzeDocumentUseCaseWiring().create_use_case()
-        audited_generator = result._article_classifier._llm_generator
-        assert isinstance(audited_generator, AuditedLlmGeneratorAdapter)
+        audited_generator = TruncationGuardUnwrapperForTest.audited_generator(
+            result._article_classifier._llm_generator
+        )
         generator = audited_generator._generator
         self.assertIsInstance(generator, OllamaGeneratorAdapter)
         assert isinstance(generator, OllamaGeneratorAdapter)
@@ -596,8 +509,9 @@ class TestAnalyzeDocumentUseCaseWiring(TestCase):
     def test_env_var_overrides_ollama_num_ctx(self):
         with patch.dict(environ, {"OLLAMA_NUM_CTX": "16384"}):
             result = AnalyzeDocumentUseCaseWiring().create_use_case()
-        audited_generator = result._article_classifier._llm_generator
-        assert isinstance(audited_generator, AuditedLlmGeneratorAdapter)
+        audited_generator = TruncationGuardUnwrapperForTest.audited_generator(
+            result._article_classifier._llm_generator
+        )
         generator = audited_generator._generator
         self.assertIsInstance(generator, OllamaGeneratorAdapter)
         assert isinstance(generator, OllamaGeneratorAdapter)
@@ -608,23 +522,44 @@ class TestAnalyzeDocumentUseCaseWiring(TestCase):
         use_case = self._create_use_case_from_test_settings()
         analyzer = use_case._quality_analyzer._editorial_suitability_analyzer
         self.assertAlmostEqual(analyzer._temperature, expected["article_classifier_temperature"])
-        self.assertEqual(analyzer._num_predict, expected["article_classifier_num_predict"])
+        self.assertEqual(
+            analyzer._max_output_tokens, expected["editorial_suitability_max_output_tokens"]
+        )
 
     def test_env_vars_override_editorial_suitability_generation_options(self):
         with patch.dict(
             environ,
-            {"ARTICLE_CLASSIFIER_TEMPERATURE": "0.4", "ARTICLE_CLASSIFIER_NUM_PREDICT": "512"},
+            {
+                "ARTICLE_CLASSIFIER_TEMPERATURE": "0.4",
+                "EDITORIAL_SUITABILITY_MAX_OUTPUT_TOKENS": "512",
+            },
         ):
             use_case = AnalyzeDocumentUseCaseWiring().create_use_case()
         analyzer = use_case._quality_analyzer._editorial_suitability_analyzer
         self.assertAlmostEqual(analyzer._temperature, 0.4)
-        self.assertEqual(analyzer._num_predict, 512)
+        self.assertEqual(analyzer._max_output_tokens, 512)
+
+    def test_article_classifier_uses_article_classification_max_output_tokens_from_settings(self):
+        expected = CompleteTestSettings.expected_values()
+        use_case = self._create_use_case_from_test_settings()
+        self.assertEqual(
+            use_case._article_classifier._max_output_tokens,
+            expected["article_classification_max_output_tokens"],
+        )
+
+    def test_quality_analyzer_uses_quality_analysis_max_output_tokens_from_settings(self):
+        expected = CompleteTestSettings.expected_values()
+        use_case = self._create_use_case_from_test_settings()
+        self.assertEqual(
+            use_case._quality_analyzer._max_output_tokens,
+            expected["quality_analysis_max_output_tokens"],
+        )
 
     def test_default_wiring_uses_ollama_generator_and_provider(self):
         use_case = AnalyzeDocumentUseCaseWiring().create_use_case()
-        classifier_generator = use_case._article_classifier._llm_generator
-        self.assertIsInstance(classifier_generator, AuditedLlmGeneratorAdapter)
-        assert isinstance(classifier_generator, AuditedLlmGeneratorAdapter)
+        classifier_generator = TruncationGuardUnwrapperForTest.audited_generator(
+            use_case._article_classifier._llm_generator
+        )
         self.assertEqual(classifier_generator._provider, AiProvider.OLLAMA)
         self.assertIsInstance(classifier_generator._generator, OllamaGeneratorAdapter)
         assert isinstance(classifier_generator._generator, OllamaGeneratorAdapter)
@@ -647,26 +582,24 @@ class TestAnalyzeDocumentUseCaseWiring(TestCase):
             ) as mock_load:
                 use_case = AnalyzeDocumentUseCaseWiring().create_use_case()
 
-        classifier_generator = use_case._article_classifier._llm_generator
-        quality_generator = use_case._quality_analyzer._llm_generator
-        editorial_generator = (
+        classifier_generator = TruncationGuardUnwrapperForTest.audited_generator(
+            use_case._article_classifier._llm_generator
+        )
+        quality_generator = TruncationGuardUnwrapperForTest.audited_generator(
+            use_case._quality_analyzer._llm_generator
+        )
+        editorial_generator = TruncationGuardUnwrapperForTest.audited_generator(
             use_case._quality_analyzer._editorial_suitability_analyzer._llm_generator
         )
 
-        self.assertIsInstance(classifier_generator, AuditedLlmGeneratorAdapter)
-        assert isinstance(classifier_generator, AuditedLlmGeneratorAdapter)
         self.assertEqual(classifier_generator._provider, AiProvider.CLAUDE)
         self.assertEqual(classifier_generator._model_name, "claude-3-7-sonnet")
         self.assertIs(classifier_generator._generator, fake_generator)
 
-        self.assertIsInstance(quality_generator, AuditedLlmGeneratorAdapter)
-        assert isinstance(quality_generator, AuditedLlmGeneratorAdapter)
         self.assertEqual(quality_generator._provider, AiProvider.CLAUDE)
         self.assertEqual(quality_generator._model_name, "claude-3-7-sonnet")
         self.assertIs(quality_generator._generator, fake_generator)
 
-        self.assertIsInstance(editorial_generator, AuditedLlmGeneratorAdapter)
-        assert isinstance(editorial_generator, AuditedLlmGeneratorAdapter)
         self.assertEqual(editorial_generator._provider, AiProvider.CLAUDE)
         self.assertEqual(editorial_generator._model_name, "claude-3-7-sonnet")
         self.assertIs(editorial_generator._generator, fake_generator)
@@ -717,9 +650,9 @@ class TestAnalyzeDocumentUseCaseWiring(TestCase):
             ) as mock_load:
                 use_case = AnalyzeDocumentUseCaseWiring().create_use_case()
 
-        classifier_generator = use_case._article_classifier._llm_generator
-        self.assertIsInstance(classifier_generator, AuditedLlmGeneratorAdapter)
-        assert isinstance(classifier_generator, AuditedLlmGeneratorAdapter)
+        classifier_generator = TruncationGuardUnwrapperForTest.audited_generator(
+            use_case._article_classifier._llm_generator
+        )
         self.assertEqual(classifier_generator._provider, AiProvider.OLLAMA)
         self.assertIsInstance(classifier_generator._generator, OllamaGeneratorAdapter)
         assert isinstance(classifier_generator._generator, OllamaGeneratorAdapter)
@@ -733,3 +666,78 @@ class TestAnalyzeDocumentUseCaseWiring(TestCase):
         )
         self.assertIsInstance(text, str)
         self.assertGreater(len(text), 0)
+
+
+class TestAnalyzeDocumentUseCaseWiringPromptsRoot(TestCase):
+    PROMPT_RELATIVE_PATHS = (
+        "classification/s4_s5_s6_signal_prompt.txt",
+        "quality/alignment_prompt.txt",
+        "quality/argumentation_conclusions_prompt.txt",
+        "quality/clarity_coherence_prompt.txt",
+        "quality/contribution_prompt.txt",
+        "quality/research_lines.txt",
+    )
+
+    def test_create_use_case_reads_prompt_templates_from_custom_prompts_root(self):
+        prompts_root = self._write_prompts_root(content_prefix="custom")
+        with patch.dict(environ, self._complete_environment(), clear=True):
+            use_case = AnalyzeDocumentUseCaseWiring(prompts_root=prompts_root).create_use_case()
+
+        self.assertEqual(
+            use_case._article_classifier._signal_prompt_template,
+            "custom s4_s5_s6_signal_prompt",
+        )
+        self.assertEqual(
+            use_case._quality_analyzer._clarity_coherence_prompt_template,
+            "custom clarity_coherence_prompt",
+        )
+        self.assertEqual(
+            use_case._quality_analyzer._argumentation_conclusions_prompt_template,
+            "custom argumentation_conclusions_prompt",
+        )
+        suitability_analyzer = use_case._quality_analyzer._editorial_suitability_analyzer
+        self.assertEqual(
+            suitability_analyzer._contribution_prompt_template,
+            "custom contribution_prompt",
+        )
+        self.assertEqual(
+            suitability_analyzer._alignment_prompt_template,
+            "custom alignment_prompt",
+        )
+        self.assertEqual(suitability_analyzer._research_lines, "custom research_lines")
+
+    def test_create_use_case_loads_renamed_v2_prompt_set_from_its_root(self):
+        v2_prompts_root = PROMPTS_ROOT / "v2"
+        with patch.dict(environ, self._complete_environment(), clear=True):
+            use_case = AnalyzeDocumentUseCaseWiring(prompts_root=v2_prompts_root).create_use_case()
+
+        self.assertEqual(
+            use_case._article_classifier._signal_prompt_template,
+            (v2_prompts_root / "classification" / "s4_s5_s6_signal_prompt.txt").read_text(
+                encoding="utf-8"
+            ),
+        )
+        self.assertEqual(
+            use_case._quality_analyzer._clarity_coherence_prompt_template,
+            (v2_prompts_root / "quality" / "clarity_coherence_prompt.txt").read_text(
+                encoding="utf-8"
+            ),
+        )
+
+    @staticmethod
+    def _complete_environment() -> dict[str, str]:
+        return {
+            **CompleteTestEnvironment.application_variables(),
+            "METRICS_DATABASE_PATH": "/custom/path/metrics.db",
+            "LOG_FILE_PATH": "/custom/path/silvina.log",
+        }
+
+    def _write_prompts_root(self, content_prefix: str) -> Path:
+        temporary_directory = TemporaryDirectory()
+        self.addCleanup(temporary_directory.cleanup)
+        prompts_root = Path(temporary_directory.name)
+        for relative_path in self.PROMPT_RELATIVE_PATHS:
+            prompt_path = prompts_root / relative_path
+            prompt_path.parent.mkdir(parents=True, exist_ok=True)
+            prompt_path.write_text(f"{content_prefix} {prompt_path.stem}", encoding="utf-8")
+        return prompts_root

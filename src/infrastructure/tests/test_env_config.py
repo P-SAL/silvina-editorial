@@ -108,21 +108,6 @@ class TestEnvConfig(TestCase):
             config = EnvConfig()
         self.assertEqual(config.grammar_max_replacements, 7)
 
-    def test_env_var_overrides_grammar_max_paragraphs(self):
-        with patch.dict(environ, {"GRAMMAR_MAX_PARAGRAPHS": "25"}):
-            config = EnvConfig()
-        self.assertEqual(config.grammar_max_paragraphs, 25)
-
-    def test_env_var_overrides_grammar_max_chars(self):
-        with patch.dict(environ, {"GRAMMAR_MAX_CHARS": "6000"}):
-            config = EnvConfig()
-        self.assertEqual(config.grammar_max_chars, 6000)
-
-    def test_env_var_overrides_grammar_max_errors(self):
-        with patch.dict(environ, {"GRAMMAR_MAX_ERRORS": "15"}):
-            config = EnvConfig()
-        self.assertEqual(config.grammar_max_errors, 15)
-
     def test_env_var_overrides_structure_max_header_length(self):
         with patch.dict(environ, {"STRUCTURE_MAX_HEADER_LENGTH": "42"}):
             config = EnvConfig()
@@ -132,32 +117,6 @@ class TestEnvConfig(TestCase):
         with patch.dict(environ, {"ARTICLE_CLASSIFIER_TEMPERATURE": "0.5"}):
             config = EnvConfig()
         self.assertAlmostEqual(config.article_classifier_temperature, 0.5)
-
-    def test_env_var_overrides_article_classification_sample_introduction_character_limit(self):
-        with patch.dict(
-            environ, {"ARTICLE_CLASSIFICATION_SAMPLE_INTRODUCTION_CHARACTER_LIMIT": "4000"}
-        ):
-            config = EnvConfig()
-        self.assertEqual(config.article_classification_sample_introduction_character_limit, 4000)
-
-    def test_env_var_overrides_article_classification_sample_conclusion_character_limit(self):
-        with patch.dict(
-            environ, {"ARTICLE_CLASSIFICATION_SAMPLE_CONCLUSION_CHARACTER_LIMIT": "3000"}
-        ):
-            config = EnvConfig()
-        self.assertEqual(config.article_classification_sample_conclusion_character_limit, 3000)
-
-    def test_env_var_overrides_article_classification_sample_fallback_character_limit(self):
-        with patch.dict(
-            environ, {"ARTICLE_CLASSIFICATION_SAMPLE_FALLBACK_CHARACTER_LIMIT": "7000"}
-        ):
-            config = EnvConfig()
-        self.assertEqual(config.article_classification_sample_fallback_character_limit, 7000)
-
-    def test_env_var_overrides_article_classification_bibliography_header_max_length(self):
-        with patch.dict(environ, {"ARTICLE_CLASSIFICATION_BIBLIOGRAPHY_HEADER_MAX_LENGTH": "40"}):
-            config = EnvConfig()
-        self.assertEqual(config.article_classification_bibliography_header_max_length, 40)
 
     def test_env_var_overrides_ollama_model_name(self):
         with patch.dict(environ, {"OLLAMA_MODEL_NAME": "custom-model"}):
@@ -371,36 +330,6 @@ class TestEnvConfig(TestCase):
             config = EnvConfig()
         self.assertTrue(config.external_llm_think)
 
-    def test_env_var_overrides_quality_text_sample_reference_line_prefix_length(self):
-        with patch.dict(environ, {"QUALITY_TEXT_SAMPLE_REFERENCE_LINE_PREFIX_LENGTH": "120"}):
-            config = EnvConfig()
-        self.assertEqual(config.quality_text_sample_reference_line_prefix_length, 120)
-
-    def test_env_var_overrides_quality_text_sample_introduction_paragraph_count(self):
-        with patch.dict(environ, {"QUALITY_TEXT_SAMPLE_INTRODUCTION_PARAGRAPH_COUNT": "5"}):
-            config = EnvConfig()
-        self.assertEqual(config.quality_text_sample_introduction_paragraph_count, 5)
-
-    def test_env_var_overrides_quality_text_sample_middle_paragraph_count(self):
-        with patch.dict(environ, {"QUALITY_TEXT_SAMPLE_MIDDLE_PARAGRAPH_COUNT": "4"}):
-            config = EnvConfig()
-        self.assertEqual(config.quality_text_sample_middle_paragraph_count, 4)
-
-    def test_env_var_overrides_quality_text_sample_conclusion_paragraph_limit(self):
-        with patch.dict(environ, {"QUALITY_TEXT_SAMPLE_CONCLUSION_PARAGRAPH_LIMIT": "6"}):
-            config = EnvConfig()
-        self.assertEqual(config.quality_text_sample_conclusion_paragraph_limit, 6)
-
-    def test_env_var_overrides_quality_text_sample_fallback_tail_paragraph_count(self):
-        with patch.dict(environ, {"QUALITY_TEXT_SAMPLE_FALLBACK_TAIL_PARAGRAPH_COUNT": "4"}):
-            config = EnvConfig()
-        self.assertEqual(config.quality_text_sample_fallback_tail_paragraph_count, 4)
-
-    def test_env_var_overrides_quality_text_sample_conclusion_header_marker(self):
-        with patch.dict(environ, {"QUALITY_TEXT_SAMPLE_CONCLUSION_HEADER_MARKER": "cierre"}):
-            config = EnvConfig()
-        self.assertEqual(config.quality_text_sample_conclusion_header_marker, "cierre")
-
     def test_env_var_overrides_quality_threshold(self):
         with patch.dict(environ, {"QUALITY_THRESHOLD": "6.5"}):
             config = EnvConfig()
@@ -455,58 +384,11 @@ class TestEnvConfig(TestCase):
         self.assertAlmostEqual(settings.publish_threshold, 8.0)
         self.assertEqual(settings.citation_count_threshold, 20)
 
-    def test_get_quality_text_sampling_settings_reflects_env_overrides(self):
-        overrides = {
-            "QUALITY_MIN_SAMPLE_WORD_COUNT": "500",
-            "QUALITY_TEXT_SAMPLE_CHARACTER_LIMIT": "9000",
-            "QUALITY_TEXT_SAMPLE_REFERENCE_LINE_PREFIX_LENGTH": "90",
-            "QUALITY_TEXT_SAMPLE_INTRODUCTION_PARAGRAPH_COUNT": "4",
-            "QUALITY_TEXT_SAMPLE_MIDDLE_PARAGRAPH_COUNT": "3",
-            "QUALITY_TEXT_SAMPLE_CONCLUSION_PARAGRAPH_LIMIT": "5",
-            "QUALITY_TEXT_SAMPLE_FALLBACK_TAIL_PARAGRAPH_COUNT": "3",
-            "QUALITY_TEXT_SAMPLE_CONCLUSION_HEADER_MARKER": "cierre",
-        }
-        with patch.dict(environ, overrides):
-            settings = EnvConfig().get_quality_text_sampling_settings()
-
-        self.assertEqual(settings.min_sample_word_count, 500)
-        self.assertEqual(settings.text_sample_character_limit, 9000)
-        self.assertEqual(settings.reference_line_prefix_length, 90)
-        self.assertEqual(settings.introduction_paragraph_count, 4)
-        self.assertEqual(settings.middle_paragraph_count, 3)
-        self.assertEqual(settings.conclusion_paragraph_limit, 5)
-        self.assertEqual(settings.fallback_tail_paragraph_count, 3)
-        self.assertEqual(settings.conclusion_header_marker, "cierre")
-
-    def test_get_classification_text_sampling_settings_reflects_env_overrides(self):
-        overrides = {
-            "ARTICLE_CLASSIFICATION_SAMPLE_INTRODUCTION_CHARACTER_LIMIT": "4000",
-            "ARTICLE_CLASSIFICATION_SAMPLE_CONCLUSION_CHARACTER_LIMIT": "3000",
-            "ARTICLE_CLASSIFICATION_SAMPLE_FALLBACK_CHARACTER_LIMIT": "7000",
-            "ARTICLE_CLASSIFICATION_BIBLIOGRAPHY_HEADER_MAX_LENGTH": "40",
-        }
-        with patch.dict(environ, overrides):
-            settings = EnvConfig().get_classification_text_sampling_settings()
-
-        self.assertEqual(settings.introduction_character_limit, 4000)
-        self.assertEqual(settings.conclusion_character_limit, 3000)
-        self.assertEqual(settings.fallback_character_limit, 7000)
-        self.assertEqual(settings.bibliography_header_max_length, 40)
-
     def test_get_language_tool_settings_reflects_env_overrides(self):
-        overrides = {
-            "GRAMMAR_MAX_REPLACEMENTS": "5",
-            "GRAMMAR_MAX_PARAGRAPHS": "30",
-            "GRAMMAR_MAX_CHARS": "8000",
-            "GRAMMAR_MAX_ERRORS": "15",
-        }
-        with patch.dict(environ, overrides):
+        with patch.dict(environ, {"GRAMMAR_MAX_REPLACEMENTS": "5"}):
             settings = EnvConfig().get_language_tool_settings()
 
         self.assertEqual(settings.max_replacements, 5)
-        self.assertEqual(settings.max_paragraphs, 30)
-        self.assertEqual(settings.max_chars, 8000)
-        self.assertEqual(settings.max_errors, 15)
 
     def test_env_var_overrides_app_mode_to_debug(self):
         with patch.dict(environ, {"APP_MODE": "DEBUG"}):

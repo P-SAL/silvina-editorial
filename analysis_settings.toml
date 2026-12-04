@@ -4,9 +4,6 @@
 
 [grammar]
 max_replacements = 3
-max_paragraphs = 20
-max_chars = 75000
-max_errors = 10
 
 [structure]
 max_header_length = 100
@@ -16,13 +13,11 @@ max_author_name_length = 100
 
 [article_classifier]
 temperature = 0.1
-num_predict = 300
 
-[article_classification]
-sample_introduction_character_limit = 75000
-sample_conclusion_character_limit = 2500
-sample_fallback_character_limit = 6000
-bibliography_header_max_length = 30
+[llm_output_limits]
+article_classification_max_output_tokens = 128
+editorial_suitability_max_output_tokens = 1000
+quality_analysis_max_output_tokens = 4096
 
 [article_size]
 short_min_chars = 16000
@@ -31,18 +26,6 @@ undefined_min_chars = 24001
 undefined_max_chars = 35999
 long_min_chars = 36000
 long_max_chars = 40000
-
-[quality]
-min_sample_word_count = 10000
-
-[quality_text_sample]
-character_limit = 75000
-reference_line_prefix_length = 80
-introduction_paragraph_count = 3
-middle_paragraph_count = 2
-conclusion_paragraph_limit = 3
-fallback_tail_paragraph_count = 2
-conclusion_header_marker = "conclusi"
 
 [quality_level]
 excellent_threshold = 9.0

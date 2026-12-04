@@ -2,13 +2,7 @@ from os import getenv
 from pathlib import Path
 from re import finditer, fullmatch
 
-
-from src.domain.dtos.classification_text_sampling_settings_dto import (
-    ClassificationTextSamplingSettingsDTO,
-)
-from src.domain.dtos.quality_text_sampling_settings_dto import (
-    QualityTextSamplingSettingsDTO,
-)
+from src.domain.dtos.quality_level_thresholds_dto import QualityLevelThresholdsDTO
 from src.domain.dtos.recommendation_settings_dto import RecommendationSettingsDTO
 from src.domain.enums.ai_provider import AiProvider
 from src.domain.enums.app_mode import AppMode
@@ -41,15 +35,6 @@ class EnvConfig:
         self.grammar_max_replacements: int = settings.read_integer(
             "GRAMMAR_MAX_REPLACEMENTS", "grammar", "max_replacements"
         )
-        self.grammar_max_paragraphs: int = settings.read_integer(
-            "GRAMMAR_MAX_PARAGRAPHS", "grammar", "max_paragraphs"
-        )
-        self.grammar_max_chars: int = settings.read_integer(
-            "GRAMMAR_MAX_CHARS", "grammar", "max_chars"
-        )
-        self.grammar_max_errors: int = settings.read_integer(
-            "GRAMMAR_MAX_ERRORS", "grammar", "max_errors"
-        )
         self.structure_max_header_length: int = settings.read_integer(
             "STRUCTURE_MAX_HEADER_LENGTH", "structure", "max_header_length"
         )
@@ -57,30 +42,20 @@ class EnvConfig:
         self.article_classifier_temperature: float = settings.read_float(
             "ARTICLE_CLASSIFIER_TEMPERATURE", "article_classifier", "temperature"
         )
-        self.article_classifier_num_predict: int = settings.read_integer(
-            "ARTICLE_CLASSIFIER_NUM_PREDICT", "article_classifier", "num_predict"
+        self.article_classification_max_output_tokens: int = settings.read_integer(
+            "ARTICLE_CLASSIFICATION_MAX_OUTPUT_TOKENS",
+            "llm_output_limits",
+            "article_classification_max_output_tokens",
         )
-        self.article_classification_sample_introduction_character_limit: int = (
-            settings.read_integer(
-                "ARTICLE_CLASSIFICATION_SAMPLE_INTRODUCTION_CHARACTER_LIMIT",
-                "article_classification",
-                "sample_introduction_character_limit",
-            )
+        self.editorial_suitability_max_output_tokens: int = settings.read_integer(
+            "EDITORIAL_SUITABILITY_MAX_OUTPUT_TOKENS",
+            "llm_output_limits",
+            "editorial_suitability_max_output_tokens",
         )
-        self.article_classification_sample_conclusion_character_limit: int = settings.read_integer(
-            "ARTICLE_CLASSIFICATION_SAMPLE_CONCLUSION_CHARACTER_LIMIT",
-            "article_classification",
-            "sample_conclusion_character_limit",
-        )
-        self.article_classification_sample_fallback_character_limit: int = settings.read_integer(
-            "ARTICLE_CLASSIFICATION_SAMPLE_FALLBACK_CHARACTER_LIMIT",
-            "article_classification",
-            "sample_fallback_character_limit",
-        )
-        self.article_classification_bibliography_header_max_length: int = settings.read_integer(
-            "ARTICLE_CLASSIFICATION_BIBLIOGRAPHY_HEADER_MAX_LENGTH",
-            "article_classification",
-            "bibliography_header_max_length",
+        self.quality_analysis_max_output_tokens: int = settings.read_integer(
+            "QUALITY_ANALYSIS_MAX_OUTPUT_TOKENS",
+            "llm_output_limits",
+            "quality_analysis_max_output_tokens",
         )
 
         self.article_size_short_min_chars: int = settings.read_integer(
@@ -116,43 +91,6 @@ class EnvConfig:
             "quality_level",
             "needs_improvement_threshold",
         )
-        self.quality_min_sample_word_count: int = settings.read_integer(
-            "QUALITY_MIN_SAMPLE_WORD_COUNT", "quality", "min_sample_word_count"
-        )
-        self.quality_text_sample_character_limit: int = settings.read_integer(
-            "QUALITY_TEXT_SAMPLE_CHARACTER_LIMIT", "quality_text_sample", "character_limit"
-        )
-        self.quality_text_sample_reference_line_prefix_length: int = settings.read_integer(
-            "QUALITY_TEXT_SAMPLE_REFERENCE_LINE_PREFIX_LENGTH",
-            "quality_text_sample",
-            "reference_line_prefix_length",
-        )
-        self.quality_text_sample_introduction_paragraph_count: int = settings.read_integer(
-            "QUALITY_TEXT_SAMPLE_INTRODUCTION_PARAGRAPH_COUNT",
-            "quality_text_sample",
-            "introduction_paragraph_count",
-        )
-        self.quality_text_sample_middle_paragraph_count: int = settings.read_integer(
-            "QUALITY_TEXT_SAMPLE_MIDDLE_PARAGRAPH_COUNT",
-            "quality_text_sample",
-            "middle_paragraph_count",
-        )
-        self.quality_text_sample_conclusion_paragraph_limit: int = settings.read_integer(
-            "QUALITY_TEXT_SAMPLE_CONCLUSION_PARAGRAPH_LIMIT",
-            "quality_text_sample",
-            "conclusion_paragraph_limit",
-        )
-        self.quality_text_sample_fallback_tail_paragraph_count: int = settings.read_integer(
-            "QUALITY_TEXT_SAMPLE_FALLBACK_TAIL_PARAGRAPH_COUNT",
-            "quality_text_sample",
-            "fallback_tail_paragraph_count",
-        )
-        self.quality_text_sample_conclusion_header_marker: str = settings.read_string(
-            "QUALITY_TEXT_SAMPLE_CONCLUSION_HEADER_MARKER",
-            "quality_text_sample",
-            "conclusion_header_marker",
-        )
-
         self.ollama_model_name: str = self._get_required_env("OLLAMA_MODEL_NAME")
         self.ollama_base_url: str = self._get_required_env("OLLAMA_BASE_URL")
         self.ollama_think: bool = self._parse_boolean("OLLAMA_THINK")
@@ -253,38 +191,18 @@ class EnvConfig:
             critical_grammar_threshold=self.critical_grammar_threshold,
         )
 
-    def get_quality_text_sampling_settings(self) -> QualityTextSamplingSettingsDTO:
-        """Builds QualityTextSamplingSettingsDTO from cached configuration values."""
-        return QualityTextSamplingSettingsDTO(
-            min_sample_word_count=self.quality_min_sample_word_count,
-            text_sample_character_limit=self.quality_text_sample_character_limit,
-            reference_line_prefix_length=self.quality_text_sample_reference_line_prefix_length,
-            introduction_paragraph_count=self.quality_text_sample_introduction_paragraph_count,
-            middle_paragraph_count=self.quality_text_sample_middle_paragraph_count,
-            conclusion_paragraph_limit=self.quality_text_sample_conclusion_paragraph_limit,
-            fallback_tail_paragraph_count=self.quality_text_sample_fallback_tail_paragraph_count,
-            conclusion_header_marker=self.quality_text_sample_conclusion_header_marker,
-        )
-
-    def get_classification_text_sampling_settings(
-        self,
-    ) -> ClassificationTextSamplingSettingsDTO:
-        """Builds ClassificationTextSamplingSettingsDTO from cached configuration values."""
-        return ClassificationTextSamplingSettingsDTO(
-            introduction_character_limit=self.article_classification_sample_introduction_character_limit,
-            conclusion_character_limit=self.article_classification_sample_conclusion_character_limit,
-            fallback_character_limit=self.article_classification_sample_fallback_character_limit,
-            bibliography_header_max_length=self.article_classification_bibliography_header_max_length,
+    def get_quality_level_thresholds(self) -> QualityLevelThresholdsDTO:
+        """Builds QualityLevelThresholdsDTO from cached configuration values."""
+        return QualityLevelThresholdsDTO(
+            excellent_threshold=self.quality_level_excellent_threshold,
+            good_threshold=self.quality_level_good_threshold,
+            acceptable_threshold=self.quality_level_acceptable_threshold,
+            needs_improvement_threshold=self.quality_level_needs_improvement_threshold,
         )
 
     def get_language_tool_settings(self) -> LanguageToolSettings:
         """Builds LanguageToolSettings from cached configuration values."""
-        return LanguageToolSettings(
-            max_replacements=self.grammar_max_replacements,
-            max_paragraphs=self.grammar_max_paragraphs,
-            max_chars=self.grammar_max_chars,
-            max_errors=self.grammar_max_errors,
-        )
+        return LanguageToolSettings(max_replacements=self.grammar_max_replacements)
 
     def _get_required_env(self, name: str) -> str:
         value = getenv(name, "").strip()
